@@ -1446,3 +1446,497 @@ fn test_purge_validator_information_aux(validators: Vec<GenesisValidator>) {
         assert!(!consensus_val_set.at(&ep).is_empty(&s).unwrap());
     }
 }
+
+/// Ed25519 consensus key rule, upgrade migration and promotion rule: a
+/// validator that already sits in the consensus set of a future epoch with a
+/// secp256k1 consensus key (registered before the rule was enforced) is
+/// removed by `remove_validators_without_ed25519_consensus_key`, and a later
+/// bond does not bring it back into the validator sets.
+#[test]
+fn test_remove_validators_without_ed25519_consensus_key() {
+    use crate::storage::validator_state_handle;
+    use crate::types::ValidatorState;
+    use crate::validator_set_update::remove_validators_without_ed25519_consensus_key;
+
+    let secp_pk = || {
+        key::common::PublicKey::Secp256k1(
+            key::testing::gen_keypair::<key::secp256k1::SigScheme>().ref_to(),
+        )
+    };
+    let mut s = TestState::default();
+    let mut current_epoch = s.in_mem().block.epoch;
+    let genesis_validator = GenesisValidator {
+        address: address::testing::established_address_1(),
+        tokens: token::Amount::native_whole(1_000_000),
+        consensus_key: common_sk_from_simple_seed(1).to_public(),
+        protocol_key: common_sk_from_simple_seed(2).to_public(),
+        eth_cold_key: secp_pk(),
+        eth_hot_key: secp_pk(),
+        commission_rate: Dec::new(5, 2).unwrap(),
+        max_commission_rate_change: Dec::new(5, 2).unwrap(),
+        metadata: Default::default(),
+    };
+    let params = test_init_genesis(
+        &mut s,
+        OwnedPosParams::default(),
+        [genesis_validator].into_iter(),
+        current_epoch,
+    )
+    .unwrap();
+    current_epoch = advance_epoch(&mut s, &params);
+
+    // A new validator with an Ed25519 key, bonded into the consensus set
+    let validator = address::testing::established_address_2();
+    become_validator(
+        &mut s,
+        BecomeValidator {
+            params: &params,
+            address: &validator,
+            consensus_key: &common_sk_from_simple_seed(3).to_public(),
+            protocol_key: &common_sk_from_simple_seed(4).to_public(),
+            eth_cold_key: &secp_pk(),
+            eth_hot_key: &secp_pk(),
+            current_epoch,
+            commission_rate: Dec::new(5, 2).unwrap(),
+            max_commission_rate_change: Dec::new(5, 2).unwrap(),
+            metadata: Default::default(),
+            offset_opt: None,
+        },
+    )
+    .unwrap();
+    let staking_token = staking_token_address(&s);
+    let amount = token::Amount::native_whole(1_000_000);
+    credit_tokens(&mut s, &staking_token, &validator, amount * 2).unwrap();
+    bond_tokens(&mut s, None, &validator, amount, current_epoch, None).unwrap();
+    let pipeline_epoch = current_epoch + params.pipeline_len;
+    assert_eq!(
+        validator_state_handle(&validator)
+            .get(&s, pipeline_epoch, &params)
+            .unwrap(),
+        Some(ValidatorState::Consensus),
+        "precondition: the bonded validator is in the consensus set"
+    );
+
+    // Model a consensus key registered before the rule was enforced
+    validator_consensus_key_handle(&validator)
+        .set::<_, GovStore<_>>(
+            &mut s,
+            secp_pk(),
+            current_epoch,
+            params.pipeline_len,
+        )
+        .unwrap();
+
+    // The upgrade migration removes it from the sets
+    let removed = remove_validators_without_ed25519_consensus_key::<
+        _,
+        GovStore<_>,
+    >(&mut s, &params, current_epoch, 1)
+    .unwrap();
+    assert!(removed.contains(&(pipeline_epoch, validator.clone())));
+    assert_eq!(
+        validator_state_handle(&validator)
+            .get(&s, pipeline_epoch, &params)
+            .unwrap(),
+        Some(ValidatorState::BelowThreshold)
+    );
+    let consensus =
+        read_consensus_validator_set_addresses_with_stake(&s, pipeline_epoch)
+            .unwrap();
+    assert!(consensus.iter().all(|v| v.address != validator));
+    assert!(
+        consensus
+            .iter()
+            .any(|v| v.address == address::testing::established_address_1()),
+        "the genesis validator stays in the consensus set"
+    );
+
+    // A further bond must not bring it back (promotion rule)
+    bond_tokens(&mut s, None, &validator, amount, current_epoch, None).unwrap();
+    let state_after_bond = validator_state_handle(&validator)
+        .get(&s, pipeline_epoch, &params)
+        .unwrap();
+    assert_eq!(state_after_bond, Some(ValidatorState::BelowThreshold));
+    let consensus =
+        read_consensus_validator_set_addresses_with_stake(&s, pipeline_epoch)
+            .unwrap();
+    assert!(consensus.iter().all(|v| v.address != validator));
+}
+
+/// The promotion of a below-capacity validator to the consensus set must skip
+/// a validator whose consensus key is not Ed25519 (which CometBFT would
+/// reject), eject it to the below-threshold state, and promote the next
+/// eligible validator instead. Covers the native jailing/slashing path that
+/// no VP guards.
+#[test]
+fn test_promote_skips_non_ed25519_below_capacity_validator() {
+    use crate::storage::{
+        read_below_capacity_validator_set_addresses_with_stake,
+        validator_state_handle,
+    };
+    use crate::types::ValidatorState;
+    use crate::validator_set_update::{
+        insert_validator_into_validator_set,
+        promote_next_below_capacity_validator_to_consensus,
+    };
+
+    let secp_pk = || {
+        key::common::PublicKey::Secp256k1(
+            key::testing::gen_keypair::<key::secp256k1::SigScheme>().ref_to(),
+        )
+    };
+    let mut s = TestState::default();
+    let current_epoch = s.in_mem().block.epoch;
+    // Single consensus slot so further validators land below-capacity
+    let genesis_validator = GenesisValidator {
+        address: address::testing::established_address_1(),
+        tokens: token::Amount::native_whole(1_000_000),
+        consensus_key: common_sk_from_simple_seed(1).to_public(),
+        protocol_key: common_sk_from_simple_seed(2).to_public(),
+        eth_cold_key: secp_pk(),
+        eth_hot_key: secp_pk(),
+        commission_rate: Dec::new(5, 2).unwrap(),
+        max_commission_rate_change: Dec::new(5, 2).unwrap(),
+        metadata: Default::default(),
+    };
+    let mut params = OwnedPosParams::default();
+    params.max_validator_slots = 1;
+    let params = test_init_genesis(
+        &mut s,
+        params,
+        [genesis_validator].into_iter(),
+        current_epoch,
+    )
+    .unwrap();
+
+    // Two below-capacity validators, both inserted with Ed25519 keys so the
+    // insertion guard admits them; the first one, which has the higher
+    // below-capacity stake, then gets a secp256k1 key.
+    let secp_validator = address::testing::established_address_2();
+    let ed25519_validator = address::testing::established_address_3();
+    let secp_validator_ck = common_sk_from_simple_seed(10).to_public();
+    let ed25519_validator_ck = common_sk_from_simple_seed(11).to_public();
+    for (addr, ck, stake) in [
+        (&secp_validator, &secp_validator_ck, 900_000u64),
+        (&ed25519_validator, &ed25519_validator_ck, 800_000u64),
+    ] {
+        validator_consensus_key_handle(addr)
+            .set::<_, GovStore<_>>(
+                &mut s,
+                ck.clone(),
+                current_epoch,
+                params.pipeline_len,
+            )
+            .unwrap();
+        insert_validator_into_validator_set::<_, GovStore<_>>(
+            &mut s,
+            &params,
+            addr,
+            token::Amount::native_whole(stake),
+            current_epoch,
+            params.pipeline_len,
+        )
+        .unwrap();
+    }
+    let epoch = current_epoch + params.pipeline_len;
+    // Swap its key to secp256k1, as for a key registered before the rule
+    validator_consensus_key_handle(&secp_validator)
+        .set::<_, GovStore<_>>(
+            &mut s,
+            secp_pk(),
+            current_epoch,
+            params.pipeline_len,
+        )
+        .unwrap();
+
+    let below =
+        read_below_capacity_validator_set_addresses_with_stake(&s, epoch)
+            .unwrap();
+    assert!(below.iter().any(|v| v.address == secp_validator));
+    assert!(below.iter().any(|v| v.address == ed25519_validator));
+
+    // Promote one validator into a freed consensus slot
+    promote_next_below_capacity_validator_to_consensus::<_, GovStore<_>>(
+        &mut s,
+        current_epoch,
+        params.pipeline_len,
+    )
+    .unwrap();
+
+    let consensus =
+        read_consensus_validator_set_addresses_with_stake(&s, epoch).unwrap();
+    let secp_validator_state = validator_state_handle(&secp_validator)
+        .get(&s, epoch, &params)
+        .unwrap();
+    let ed25519_validator_state = validator_state_handle(&ed25519_validator)
+        .get(&s, epoch, &params)
+        .unwrap();
+    // The higher-staked secp256k1 validator is not promoted
+    assert!(consensus.iter().all(|v| v.address != secp_validator));
+    assert_eq!(secp_validator_state, Some(ValidatorState::BelowThreshold));
+    // The Ed25519 validator is promoted instead
+    assert!(consensus.iter().any(|v| v.address == ed25519_validator));
+    assert_eq!(ed25519_validator_state, Some(ValidatorState::Consensus));
+}
+
+/// The upgrade migration removes all validators with a non-Ed25519 consensus
+/// key in one pass and leaves the Ed25519 validators in place.
+#[test]
+fn test_remove_many_non_ed25519_validators_in_one_pass() {
+    use crate::storage::{
+        read_consensus_validator_set_addresses_with_stake,
+        validator_state_handle,
+    };
+    use crate::types::ValidatorState;
+    use crate::validator_set_update::remove_validators_without_ed25519_consensus_key;
+
+    let secp_pk = || {
+        key::common::PublicKey::Secp256k1(
+            key::testing::gen_keypair::<key::secp256k1::SigScheme>().ref_to(),
+        )
+    };
+    let mut s = TestState::default();
+    let current_epoch = s.in_mem().block.epoch;
+    let g1 = GenesisValidator {
+        address: address::testing::established_address_1(),
+        tokens: token::Amount::native_whole(1_000_000),
+        consensus_key: common_sk_from_simple_seed(1).to_public(),
+        protocol_key: common_sk_from_simple_seed(2).to_public(),
+        eth_cold_key: secp_pk(),
+        eth_hot_key: secp_pk(),
+        commission_rate: Dec::new(5, 2).unwrap(),
+        max_commission_rate_change: Dec::new(5, 2).unwrap(),
+        metadata: Default::default(),
+    };
+    // default params: max_validator_slots = 100, so every bonded validator
+    // lands in the consensus set
+    let params = test_init_genesis(
+        &mut s,
+        OwnedPosParams::default(),
+        [g1].into_iter(),
+        current_epoch,
+    )
+    .unwrap();
+    let staking_token = staking_token_address(&s);
+
+    // Four validators, each registered with an Ed25519 key and bonded (normal
+    // path, so stake and set membership stay consistent); the keys of three
+    // of them are then swapped to secp256k1, as for keys registered before
+    // the rule.
+    let make = |i: u64| {
+        address::gen_deterministic_established_address(format!("acct-{i}"))
+    };
+    let secp_validators: Vec<_> = (0..3u64).map(make).collect();
+    let ed25519_validator = make(99);
+    let amount = token::Amount::native_whole(500_000);
+    for (idx, addr) in secp_validators
+        .iter()
+        .chain(std::iter::once(&ed25519_validator))
+        .enumerate()
+    {
+        become_validator(
+            &mut s,
+            BecomeValidator {
+                params: &params,
+                address: addr,
+                consensus_key: &common_sk_from_simple_seed(100 + idx as u64)
+                    .to_public(),
+                protocol_key: &common_sk_from_simple_seed(200 + idx as u64)
+                    .to_public(),
+                eth_cold_key: &secp_pk(),
+                eth_hot_key: &secp_pk(),
+                current_epoch,
+                commission_rate: Dec::new(5, 2).unwrap(),
+                max_commission_rate_change: Dec::new(5, 2).unwrap(),
+                metadata: Default::default(),
+                offset_opt: None,
+            },
+        )
+        .unwrap();
+        credit_tokens(&mut s, &staking_token, addr, amount).unwrap();
+        bond_tokens(&mut s, None, addr, amount, current_epoch, None).unwrap();
+    }
+    let epoch = current_epoch + params.pipeline_len;
+    // Swap the three consensus keys to secp256k1
+    for addr in &secp_validators {
+        validator_consensus_key_handle(addr)
+            .set::<_, GovStore<_>>(
+                &mut s,
+                secp_pk(),
+                current_epoch,
+                params.pipeline_len,
+            )
+            .unwrap();
+    }
+    let consensus_pre =
+        read_consensus_validator_set_addresses_with_stake(&s, epoch).unwrap();
+    for a in &secp_validators {
+        assert!(
+            consensus_pre.iter().any(|v| &v.address == a),
+            "precondition: validator in the consensus set"
+        );
+    }
+
+    // One migration call removes all three
+    let removed = remove_validators_without_ed25519_consensus_key::<
+        _,
+        GovStore<_>,
+    >(&mut s, &params, current_epoch, 1)
+    .unwrap();
+
+    let consensus =
+        read_consensus_validator_set_addresses_with_stake(&s, epoch).unwrap();
+    for a in &secp_validators {
+        assert!(
+            consensus.iter().all(|v| &v.address != a),
+            "validator still in the consensus set"
+        );
+        assert_eq!(
+            validator_state_handle(a).get(&s, epoch, &params).unwrap(),
+            Some(ValidatorState::BelowThreshold),
+            "validator not below-threshold"
+        );
+    }
+    assert!(
+        consensus.iter().any(|v| v.address == ed25519_validator),
+        "Ed25519 validator dropped"
+    );
+    assert!(
+        consensus
+            .iter()
+            .any(|v| v.address == address::testing::established_address_1()),
+        "genesis dropped"
+    );
+}
+
+/// A validator already in the current epoch's consensus set with a secp256k1
+/// key is removed by the migration with `start_offset = 0`. With
+/// `start_offset = 1` the current epoch is left untouched.
+#[test]
+fn test_recovery_removes_secp_validator_from_current_epoch() {
+    use crate::storage::{
+        read_consensus_validator_set_addresses_with_stake,
+        validator_state_handle,
+    };
+    use crate::tests::helpers::advance_epoch;
+    use crate::types::ValidatorState;
+    use crate::validator_set_update::remove_validators_without_ed25519_consensus_key;
+
+    let secp_pk = || {
+        key::common::PublicKey::Secp256k1(
+            key::testing::gen_keypair::<key::secp256k1::SigScheme>().ref_to(),
+        )
+    };
+    let mut s = TestState::default();
+    let mut current_epoch = s.in_mem().block.epoch;
+    let g1 = GenesisValidator {
+        address: address::testing::established_address_1(),
+        tokens: token::Amount::native_whole(1_000_000),
+        consensus_key: common_sk_from_simple_seed(1).to_public(),
+        protocol_key: common_sk_from_simple_seed(2).to_public(),
+        eth_cold_key: secp_pk(),
+        eth_hot_key: secp_pk(),
+        commission_rate: Dec::new(5, 2).unwrap(),
+        max_commission_rate_change: Dec::new(5, 2).unwrap(),
+        metadata: Default::default(),
+    };
+    let params = test_init_genesis(
+        &mut s,
+        OwnedPosParams::default(),
+        [g1].into_iter(),
+        current_epoch,
+    )
+    .unwrap();
+    let staking_token = staking_token_address(&s);
+
+    let secp_validator =
+        address::gen_deterministic_established_address("secp-validator");
+    become_validator(
+        &mut s,
+        BecomeValidator {
+            params: &params,
+            address: &secp_validator,
+            consensus_key: &common_sk_from_simple_seed(50).to_public(),
+            protocol_key: &common_sk_from_simple_seed(51).to_public(),
+            eth_cold_key: &secp_pk(),
+            eth_hot_key: &secp_pk(),
+            current_epoch,
+            commission_rate: Dec::new(5, 2).unwrap(),
+            max_commission_rate_change: Dec::new(5, 2).unwrap(),
+            metadata: Default::default(),
+            offset_opt: None,
+        },
+    )
+    .unwrap();
+    let amount = token::Amount::native_whole(500_000);
+    credit_tokens(&mut s, &staking_token, &secp_validator, amount).unwrap();
+    bond_tokens(&mut s, None, &secp_validator, amount, current_epoch, None)
+        .unwrap();
+
+    // Advance until the validator is in the current epoch's consensus set
+    for _ in 0..params.pipeline_len {
+        current_epoch = advance_epoch(&mut s, &params);
+    }
+    assert!(
+        read_consensus_validator_set_addresses_with_stake(&s, current_epoch)
+            .unwrap()
+            .iter()
+            .any(|v| v.address == secp_validator),
+        "precondition: validator in the current-epoch consensus set"
+    );
+    // Its consensus key becomes secp256k1 at the current epoch
+    validator_consensus_key_handle(&secp_validator)
+        .set::<_, GovStore<_>>(&mut s, secp_pk(), current_epoch, 0)
+        .unwrap();
+
+    // start_offset = 1 does not touch the current epoch
+    let prevented = remove_validators_without_ed25519_consensus_key::<
+        _,
+        GovStore<_>,
+    >(&mut s, &params, current_epoch, 1)
+    .unwrap();
+    assert!(
+        !prevented
+            .iter()
+            .any(|(e, a)| *e == current_epoch && a == &secp_validator),
+        "start_offset=1 should not touch the current epoch"
+    );
+    assert!(
+        read_consensus_validator_set_addresses_with_stake(&s, current_epoch)
+            .unwrap()
+            .iter()
+            .any(|v| v.address == secp_validator),
+        "with start_offset = 1 the validator stays in the current-epoch set"
+    );
+
+    // start_offset = 0 removes it from the current epoch
+    let recovered = remove_validators_without_ed25519_consensus_key::<
+        _,
+        GovStore<_>,
+    >(&mut s, &params, current_epoch, 0)
+    .unwrap();
+    assert!(
+        recovered
+            .iter()
+            .any(|(e, a)| *e == current_epoch && a == &secp_validator)
+    );
+    let consensus =
+        read_consensus_validator_set_addresses_with_stake(&s, current_epoch)
+            .unwrap();
+    assert!(
+        consensus.iter().all(|v| v.address != secp_validator),
+        "validator still in the current-epoch consensus set"
+    );
+    assert_eq!(
+        validator_state_handle(&secp_validator)
+            .get(&s, current_epoch, &params)
+            .unwrap(),
+        Some(ValidatorState::BelowThreshold)
+    );
+    assert!(
+        consensus
+            .iter()
+            .any(|v| v.address == address::testing::established_address_1()),
+        "genesis dropped"
+    );
+}

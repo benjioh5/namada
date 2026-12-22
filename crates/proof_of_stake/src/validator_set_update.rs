@@ -4,7 +4,7 @@ use namada_core::address::Address;
 use namada_core::arith::checked;
 use namada_core::chain::Epoch;
 use namada_core::collections::{HashMap, HashSet};
-use namada_core::key::PublicKeyTmRawHash;
+use namada_core::key::{PublicKeyTmRawHash, common};
 use namada_core::token;
 use namada_systems::governance;
 use once_cell::unsync::Lazy;
@@ -12,7 +12,7 @@ use once_cell::unsync::Lazy;
 use crate::lazy_map::{NestedSubKey, SubKey};
 use crate::storage::{
     below_capacity_validator_set_handle, consensus_validator_set_handle,
-    get_num_consensus_validators, read_validator_stake,
+    get_num_consensus_validators, read_pos_params, read_validator_stake,
     validator_addresses_handle, validator_consensus_key_handle,
     validator_set_positions_handle, validator_state_handle,
 };
@@ -22,6 +22,30 @@ use crate::types::{
     ValidatorSetUpdate, ValidatorState, into_tm_voting_power,
 };
 use crate::{PosParams, Result, StorageRead, StorageWrite};
+
+/// CometBFT only accepts Ed25519 validator keys. A validator whose consensus
+/// key at `epoch` is set and is not Ed25519 must never enter the consensus or
+/// below-capacity validator sets: from either set it would end up in a
+/// validator set update sent to CometBFT (directly or after a promotion),
+/// which CometBFT would reject. Such a validator is kept in the
+/// below-threshold state regardless of its stake. A missing key is not treated
+/// as invalid here (genesis initialization inserts validators into the sets
+/// before writing their keys); the PoS VP rejects a missing key for new and
+/// changed validators.
+fn has_non_ed25519_consensus_key<S>(
+    storage: &S,
+    params: &PosParams,
+    validator: &Address,
+    epoch: Epoch,
+) -> Result<bool>
+where
+    S: StorageRead,
+{
+    Ok(matches!(
+        validator_consensus_key_handle(validator).get(storage, epoch, params)?,
+        Some(pk) if !matches!(pk, common::PublicKey::Ed25519(_))
+    ))
+}
 
 /// Update validator set at the pipeline epoch when a validator receives a new
 /// bond and when its bond is unbonded (self-bond or delegation).
@@ -275,6 +299,19 @@ where
             }
         }
     } else {
+        // Never move a validator without an Ed25519 consensus key into the
+        // validator sets, whatever its stake. This is checked before the
+        // below-threshold assertion below, because the upgrade migration
+        // (`remove_validators_without_ed25519_consensus_key`) can leave such a
+        // validator outside the sets with a stake above the threshold.
+        if has_non_ed25519_consensus_key(storage, params, validator, epoch)? {
+            tracing::warn!(
+                "Validator {validator} does not have an Ed25519 consensus key \
+                 at epoch {epoch}; keeping it out of the validator sets"
+            );
+            return Ok(());
+        }
+
         // At non-zero offset (0 is genesis only)
         if offset > 0 {
             // If there is no position at pipeline offset, then the validator
@@ -372,7 +409,14 @@ where
     let num_consensus_validators =
         get_num_consensus_validators(storage, target_epoch)?;
 
-    if stake < params.validator_stake_threshold {
+    if stake < params.validator_stake_threshold
+        || has_non_ed25519_consensus_key(
+            storage,
+            params,
+            address,
+            target_epoch,
+        )?
+    {
         validator_state_handle(address).set::<S, Gov>(
             storage,
             ValidatorState::BelowThreshold,
@@ -457,6 +501,90 @@ where
     Ok(())
 }
 
+/// One-off upgrade migration for the Ed25519 consensus key rule.
+///
+/// Validators registered with a non-Ed25519 consensus key before the rule was
+/// enforced may already sit in the consensus or below-capacity sets of future
+/// epochs. For every epoch after `current_epoch` up to the pipeline epoch,
+/// remove such validators from those sets, mark them below-threshold, and
+/// promote below-capacity validators into any consensus slots this frees.
+/// The current epoch is left untouched: its validator set has already been
+/// communicated to CometBFT. Should run before the validator set update for
+/// the next epoch is produced (i.e. not within the last two blocks of an
+/// epoch). Returns the removed `(epoch, validator)` pairs.
+pub fn remove_validators_without_ed25519_consensus_key<S, Gov>(
+    storage: &mut S,
+    params: &PosParams,
+    current_epoch: Epoch,
+    // Lowest epoch offset to clean. Use 1 for a regular upgrade (the current
+    // epoch's set was already sent to CometBFT). Use 0 to also clean the
+    // current epoch, when its validator set update was rejected by CometBFT.
+    start_offset: u64,
+) -> Result<Vec<(Epoch, Address)>>
+where
+    S: StorageRead + StorageWrite,
+    Gov: governance::Read<S>,
+{
+    // First collect what to remove, reading states before any change, as
+    // epoched states are inherited by later epochs
+    let mut plan: Vec<(u64, Epoch, Address, bool)> = Vec::new();
+    for offset in start_offset..=params.pipeline_len {
+        let epoch = checked!(current_epoch + offset)?;
+        let mut in_sets: Vec<(Address, bool)> = Vec::new();
+        for entry in
+            consensus_validator_set_handle().at(&epoch).iter(storage)?
+        {
+            let (_, address) = entry?;
+            in_sets.push((address, true));
+        }
+        for entry in below_capacity_validator_set_handle()
+            .at(&epoch)
+            .iter(storage)?
+        {
+            let (_, address) = entry?;
+            in_sets.push((address, false));
+        }
+        for (address, is_consensus) in in_sets {
+            if has_non_ed25519_consensus_key(storage, params, &address, epoch)?
+            {
+                plan.push((offset, epoch, address, is_consensus));
+            }
+        }
+    }
+
+    let mut removed = Vec::with_capacity(plan.len());
+    for offset in start_offset..=params.pipeline_len {
+        let mut freed_consensus_slots = 0_u64;
+        for (_, epoch, address, is_consensus) in
+            plan.iter().filter(|(o, ..)| *o == offset)
+        {
+            if *is_consensus {
+                remove_consensus_validator(storage, params, *epoch, address)?;
+                freed_consensus_slots = checked!(freed_consensus_slots + 1)?;
+            } else {
+                remove_below_capacity_validator(
+                    storage, params, *epoch, address,
+                )?;
+            }
+            validator_state_handle(address).set::<S, Gov>(
+                storage,
+                ValidatorState::BelowThreshold,
+                current_epoch,
+                offset,
+            )?;
+            removed.push((*epoch, address.clone()));
+        }
+        for _ in 0..freed_consensus_slots {
+            promote_next_below_capacity_validator_to_consensus::<S, Gov>(
+                storage,
+                current_epoch,
+                offset,
+            )?;
+        }
+    }
+    Ok(removed)
+}
+
 /// Remove a validator from the consensus validator set
 pub fn remove_consensus_validator<S>(
     storage: &mut S,
@@ -530,11 +658,16 @@ where
     Gov: governance::Read<S>,
 {
     let epoch = checked!(current_epoch + offset)?;
-    let below_cap_set = below_capacity_validator_set_handle().at(&epoch);
-    let max_below_capacity_amount =
-        get_max_below_capacity_validator_amount(&below_cap_set, storage)?;
+    let params = read_pos_params::<S, Gov>(storage)?;
 
-    if let Some(max_below_capacity_amount) = max_below_capacity_amount {
+    loop {
+        let below_cap_set = below_capacity_validator_set_handle().at(&epoch);
+        let max_below_capacity_amount =
+            get_max_below_capacity_validator_amount(&below_cap_set, storage)?;
+
+        let Some(max_below_capacity_amount) = max_below_capacity_amount else {
+            return Ok(());
+        };
         let max_bc_vals = below_cap_set.at(&max_below_capacity_amount.into());
         let position_to_promote = find_first_position(&max_bc_vals, storage)?
             .expect("Should be at least one below-capacity validator");
@@ -542,6 +675,24 @@ where
         let promoted_validator = max_bc_vals
             .remove(storage, &position_to_promote)?
             .expect("Should have returned a removed validator.");
+
+        // Never promote a validator whose consensus key is not Ed25519;
+        // CometBFT would reject the update. Eject it from the sets
+        // (below-threshold) and try the next below-capacity validator.
+        if has_non_ed25519_consensus_key(
+            storage,
+            &params,
+            &promoted_validator,
+            epoch,
+        )? {
+            validator_state_handle(&promoted_validator).set::<S, Gov>(
+                storage,
+                ValidatorState::BelowThreshold,
+                current_epoch,
+                offset,
+            )?;
+            continue;
+        }
 
         insert_validator_into_set(
             &consensus_validator_set_handle()
@@ -557,9 +708,8 @@ where
             current_epoch,
             offset,
         )?;
+        return Ok(());
     }
-
-    Ok(())
 }
 
 /// Communicate imminent validator set updates to Tendermint.
@@ -762,6 +912,28 @@ where
     Ok(new_consensus_validators
         .chain(prev_consensus_validators)
         .flatten()
+        // CometBFT (default consensus params) only accepts Ed25519 validator
+        // keys and rejects an update with any other key type. Never
+        // emit a non-Ed25519 key, neither as an addition nor as a removal
+        // (such a key can never have been added to CometBFT's set).
+        .filter(|update| {
+            let key = match update {
+                ValidatorSetUpdate::Consensus(ConsensusValidator {
+                    consensus_key,
+                    ..
+                }) => consensus_key,
+                ValidatorSetUpdate::Deactivated(consensus_key) => consensus_key,
+            };
+            let is_ed25519 = matches!(key, common::PublicKey::Ed25519(_));
+            if !is_ed25519 {
+                tracing::warn!(
+                    "Not communicating a non-Ed25519 consensus key {} to \
+                     CometBFT",
+                    key.tm_raw_hash()
+                );
+            }
+            is_ed25519
+        })
         .map(f)
         .collect())
 }

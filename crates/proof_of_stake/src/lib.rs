@@ -1430,6 +1430,14 @@ where
         ));
     }
 
+    // CometBFT only accepts Ed25519 validator keys, so refuse any other
+    // consensus key scheme here, as `change_consensus_key` already does
+    if !matches!(consensus_key, common::PublicKey::Ed25519(_)) {
+        return Err(Error::new_const(
+            "The consensus key of a new validator must be an Ed25519 key",
+        ));
+    }
+
     // This will fail if the key is already being used
     try_insert_consensus_key(storage, consensus_key)?;
 

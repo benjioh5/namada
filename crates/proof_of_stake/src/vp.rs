@@ -21,10 +21,14 @@ use crate::storage::{
     read_owned_pos_params, read_pos_params,
     read_validator_max_commission_rate_change, read_validator_metadata,
     validator_commission_rate_handle, validator_consensus_key_handle,
+    validator_state_handle,
 };
 use crate::storage_key::is_params_key;
-use crate::types::BondId;
-use crate::{ADDRESS, StorageRead, storage_key, token};
+use crate::types::{BondId, ValidatorState};
+use crate::{
+    ADDRESS, Epoch, LazyCollection, LazySet, StorageRead, lazy_map, lazy_set,
+    storage_key, token,
+};
 
 #[allow(missing_docs)]
 #[derive(Error, Debug)]
@@ -405,6 +409,95 @@ where
                 None => {
                     return Err(Error::new_alloc(format!(
                         "Missing validator {validator} consensus key"
+                    )));
+                }
+            }
+        }
+
+        // Reject a non-Ed25519 consensus key wherever it is written, not only
+        // at the pipeline epoch of new or changed validators: check every
+        // value written to any epoch of a validator's consensus key and every
+        // key added to the set of used consensus keys. This does not depend on
+        // which tx code performed the write or which epoch offset it used.
+        let used_consensus_keys = LazySet::<common::PublicKey>::open(
+            storage_key::consensus_keys_key(),
+        );
+        for key in keys_changed {
+            if let Some(validator) =
+                storage_key::is_validator_consensus_key_key(key)
+            {
+                let consensus_key_data =
+                    lazy_map::LazyMap::<Epoch, common::PublicKey>::open(
+                        storage_key::validator_consensus_key_key(validator)
+                            .push(&crate::epoched::LAZY_MAP_SUB_KEY.to_owned())
+                            .expect("Cannot fail to push a string segment"),
+                    );
+                if let Some(lazy_map::SubKey::Data(epoch)) =
+                    consensus_key_data.is_valid_sub_key(key)?
+                {
+                    if let Some(pk) =
+                        ctx.post().read::<common::PublicKey>(key)?
+                    {
+                        if !matches!(pk, common::PublicKey::Ed25519(_)) {
+                            return Err(Error::new_alloc(format!(
+                                "The consensus key of the validator with \
+                                 address {validator} written for epoch \
+                                 {epoch} must be an Ed25519 key"
+                            )));
+                        }
+                    }
+                }
+            } else if let Some(lazy_set::SubKey::Data(pk)) =
+                used_consensus_keys.is_valid_sub_key(key)?
+            {
+                if ctx.post().has_key(key)?
+                    && !matches!(pk, common::PublicKey::Ed25519(_))
+                {
+                    return Err(Error::new_const(
+                        "Only Ed25519 keys may be added to the set of \
+                         consensus keys",
+                    ));
+                }
+            }
+        }
+
+        // A validator whose consensus key at some epoch is not Ed25519 must
+        // never be recorded as `Consensus` or `BelowCapacity` for that epoch:
+        // it would then be sent to CometBFT in a validator set update, which
+        // CometBFT would reject. Enforce this on every validator whose
+        // state this tx writes, whatever moved it into a set - a bond,
+        // redelegation, unjailing, reactivation, or an automatic promotion
+        // triggered when another validator left a set. The PoS logic of these
+        // txs runs in the tx WASM, which may predate this rule, so the check
+        // is enforced natively here, keyed off the written state rather than
+        // the tx's actions.
+        for key in keys_changed {
+            let Some((validator, epoch)) =
+                storage_key::is_validator_state_key(key)
+            else {
+                continue;
+            };
+            let state = validator_state_handle(validator).get(
+                &ctx.post(),
+                epoch,
+                &params,
+            )?;
+            if !matches!(
+                state,
+                Some(ValidatorState::Consensus | ValidatorState::BelowCapacity)
+            ) {
+                continue;
+            }
+            if let Some(pk) = validator_consensus_key_handle(validator).get(
+                &ctx.post(),
+                epoch,
+                &params,
+            )? {
+                if !matches!(pk, common::PublicKey::Ed25519(_)) {
+                    return Err(Error::new_alloc(format!(
+                        "Validator {validator} with a non-Ed25519 consensus \
+                         key cannot be in the consensus or below-capacity \
+                         validator set at epoch {epoch}"
                     )));
                 }
             }

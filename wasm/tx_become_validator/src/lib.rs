@@ -292,6 +292,209 @@ mod tests {
         );
     }
 
+    /// Build and apply a `tx_become_validator` for `established_address_2`
+    /// with the given consensus key. Returns the validator address and the
+    /// tx result.
+    fn become_validator_with_consensus_key(
+        consensus_key: common::SecretKey,
+    ) -> (Address, TxResult) {
+        init_tx_env_with_pos();
+        let validator = established_address_2();
+        tx_host_env::with(|tx_env| {
+            tx_env.spawn_accounts([validator.clone()]);
+        });
+        let account_key = key::testing::keypair_1();
+        let protocol_key = key::testing::keypair_3();
+        let eth_hot_key =
+            key::testing::gen_keypair::<key::secp256k1::SigScheme>();
+        let eth_cold_key =
+            key::testing::gen_keypair::<key::secp256k1::SigScheme>();
+        let become_validator = BecomeValidator {
+            address: validator.clone(),
+            consensus_key: consensus_key.to_public(),
+            eth_cold_key: eth_cold_key.ref_to(),
+            eth_hot_key: eth_hot_key.ref_to(),
+            protocol_key: protocol_key.to_public(),
+            commission_rate: Dec::new(5, 2).unwrap(),
+            max_commission_rate_change: Dec::new(1, 2).unwrap(),
+            email: "bang@my.bong".to_owned(),
+            description: None,
+            website: None,
+            discord_handle: None,
+            avatar: None,
+            name: None,
+        };
+        let result = apply_become_validator_tx(
+            become_validator,
+            account_key,
+            vec![
+                consensus_key,
+                protocol_key,
+                common::SecretKey::Secp256k1(eth_hot_key),
+                common::SecretKey::Secp256k1(eth_cold_key),
+            ],
+        );
+        (validator, result)
+    }
+
+    /// A `tx_become_validator` that carries a secp256k1 consensus key in its
+    /// data must be rejected, by the tx code or by the PoS VP.
+    #[test]
+    fn test_become_validator_secp256k1_consensus_key_rejected() {
+        let (_validator, tx_result) =
+            become_validator_with_consensus_key(key::testing::keypair_4());
+        if tx_result.is_ok() {
+            let result = run_pos_vp();
+            assert!(
+                result.is_err(),
+                "a secp256k1 consensus key was accepted by both the tx and \
+                 the PoS VP"
+            );
+        }
+    }
+
+    /// Writing a secp256k1 consensus key for an epoch beyond the pipeline
+    /// epoch must be rejected by the PoS VP.
+    #[test]
+    fn test_secp256k1_consensus_key_at_later_epoch_rejected_by_vp() {
+        let (validator, tx_result) =
+            become_validator_with_consensus_key(key::testing::keypair_2());
+        tx_result.unwrap();
+        let current_epoch = ctx().get_block_epoch().unwrap();
+        let pipeline_len = OwnedPosParams::default().pipeline_len;
+        proof_of_stake::storage::validator_consensus_key_handle(&validator)
+            .set::<_, governance::Store<_>>(
+                ctx(),
+                key::testing::keypair_4().to_public(),
+                current_epoch,
+                pipeline_len + 1,
+            )
+            .unwrap();
+        let result = run_pos_vp();
+        assert!(
+            result.is_err(),
+            "PoS VP accepted a secp256k1 consensus key written beyond the \
+             pipeline epoch"
+        );
+    }
+
+    /// Adding a secp256k1 key to the set of used consensus keys must be
+    /// rejected by the PoS VP.
+    #[test]
+    fn test_secp256k1_key_in_consensus_key_set_rejected_by_vp() {
+        let (_validator, tx_result) =
+            become_validator_with_consensus_key(key::testing::keypair_2());
+        tx_result.unwrap();
+        proof_of_stake::storage::try_insert_consensus_key(
+            ctx(),
+            &key::testing::keypair_4().to_public(),
+        )
+        .unwrap();
+        let result = run_pos_vp();
+        assert!(
+            result.is_err(),
+            "PoS VP accepted a secp256k1 key in the consensus key set"
+        );
+    }
+
+    /// Register a validator with an Ed25519 key, then overwrite its consensus
+    /// key at the pipeline epoch with a secp256k1 key and commit. This models
+    /// a validator registered before the Ed25519 rule was enforced.
+    fn validator_with_secp256k1_consensus_key() -> Address {
+        let (validator, tx_result) =
+            become_validator_with_consensus_key(key::testing::keypair_2());
+        tx_result.unwrap();
+        let current_epoch = ctx().get_block_epoch().unwrap();
+        let pipeline_len = OwnedPosParams::default().pipeline_len;
+        proof_of_stake::storage::validator_consensus_key_handle(&validator)
+            .set::<_, governance::Store<_>>(
+                ctx(),
+                key::testing::keypair_4().to_public(),
+                current_epoch,
+                pipeline_len,
+            )
+            .unwrap();
+        tx_host_env::commit_tx_and_block();
+        validator
+    }
+
+    /// A validator that already holds a secp256k1 consensus key must not
+    /// enter the validator sets when it receives a bond.
+    #[test]
+    fn test_secp256k1_validator_not_promoted_by_bond() {
+        let validator = validator_with_secp256k1_consensus_key();
+        let amount = token::Amount::native_whole(1_000_000);
+        tx_host_env::with(|tx_env| {
+            let native_token = tx_env.state.in_mem().native_token.clone();
+            tx_env.credit_tokens(&validator, &native_token, amount);
+        });
+        ctx().bond_tokens(None, &validator, amount).unwrap();
+
+        let params = proof_of_stake::storage::read_pos_params::<
+            _,
+            governance::Store<_>,
+        >(&*ctx())
+        .unwrap();
+        let pipeline_epoch = ctx()
+            .get_block_epoch()
+            .unwrap()
+            .unchecked_add(params.pipeline_len);
+        let consensus_key =
+            proof_of_stake::storage::validator_consensus_key_handle(&validator)
+                .get(&*ctx(), pipeline_epoch, &params)
+                .unwrap();
+        let state = proof_of_stake::storage::validator_state_handle(&validator)
+            .get(&*ctx(), pipeline_epoch, &params)
+            .unwrap();
+        assert!(matches!(
+            consensus_key,
+            Some(common::PublicKey::Secp256k1(_))
+        ));
+        assert!(
+            !matches!(
+                state,
+                Some(proof_of_stake::types::ValidatorState::Consensus)
+                    | Some(
+                        proof_of_stake::types::ValidatorState::BelowCapacity
+                    )
+            ),
+            "a validator with a secp256k1 consensus key entered the validator \
+             sets through a bond"
+        );
+    }
+
+    /// Like `test_secp256k1_validator_not_promoted_by_bond`, but the bond is
+    /// applied by tx code that predates the promotion rule and moves the
+    /// validator into the consensus set. The native PoS VP must reject the tx.
+    #[test]
+    fn test_secp256k1_validator_promotion_rejected_by_vp() {
+        let validator = validator_with_secp256k1_consensus_key();
+        let amount = token::Amount::native_whole(1_000_000);
+        tx_host_env::with(|tx_env| {
+            let native_token = tx_env.state.in_mem().native_token.clone();
+            tx_env.credit_tokens(&validator, &native_token, amount);
+        });
+        ctx().bond_tokens(None, &validator, amount).unwrap();
+        // Emulate old tx code: the bond put the validator into the consensus
+        // set at the pipeline epoch
+        let current_epoch = ctx().get_block_epoch().unwrap();
+        let pipeline_len = OwnedPosParams::default().pipeline_len;
+        proof_of_stake::storage::validator_state_handle(&validator)
+            .set::<_, governance::Store<_>>(
+                ctx(),
+                proof_of_stake::types::ValidatorState::Consensus,
+                current_epoch,
+                pipeline_len,
+            )
+            .unwrap();
+        let result = run_pos_vp();
+        assert!(
+            result.is_err(),
+            "PoS VP accepted a tx that puts a secp256k1-key validator into \
+             the consensus set"
+        );
+    }
+
     /// Init tx env with a single genesis PoS validator
     fn init_tx_env_with_pos() {
         tx_host_env::init();
